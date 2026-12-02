@@ -2,6 +2,8 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <limits>
+
 namespace balancio_nmpc {
 
 using casadi::SX;
@@ -25,6 +27,9 @@ Params Params::from_yaml(const std::string &path) {
   p.motor_no_load_speed = get("motor_no_load_speed");
   p.motor_inertia = get("motor_inertia");
   p.g = y["g"] ? get("g") : 9.81;
+  if (y["backlash"]) p.backlash = get("backlash");
+  if (y["gear_stiffness"]) p.gear_stiffness = get("gear_stiffness");
+  if (y["gear_damping"]) p.gear_damping = get("gear_damping");
   return p;
 }
 
@@ -109,6 +114,74 @@ casadi::Function make_rk4_function(const Params &p, double dt, int substeps) {
   SX xn = x;
   for (int i = 0; i < substeps; ++i) xn = rk4_step(xn, u, dt / substeps, p);
   return casadi::Function("F", {x, u}, {xn}, {"x", "u"}, {"x_next"});
+}
+
+namespace {
+
+// dz/dt of the plant with backlash, z = [x; gap; w_m] (see Plant).
+SX backlash_dynamics(const SX &z, const SX &u, const Params &p) {
+  const SX x = z(casadi::Slice(0, NX));
+  const SX gap = z(casadi::Slice(NX, NX + 2)), w_m = z(casadi::Slice(NX + 2, NX + 4));
+  const auto [w_l, w_r] = wheel_speeds(x, p);
+  const SX slip = w_m - SX::vertcat({w_l, w_r});  // d gap / dt
+
+  // Gear mesh torque on the wheels: zero inside the gap, and the teeth push
+  // but don't pull.
+  const SX pen = fmax(gap - p.backlash, 0) + fmin(gap + p.backlash, 0);
+  const SX mesh = p.gear_stiffness * pen + p.gear_damping * slip;
+  const SX tau_c = if_else(pen > 0, fmax(mesh, 0), if_else(pen < 0, fmin(mesh, 0), 0));
+  const SX tau_m = p.max_torque * (u - w_m / p.motor_no_load_speed);
+
+  // The robot driven by the mesh torque: the model without its motors, where
+  // "duty" is the wheel torque itself and the rotors are no longer part of it.
+  Params body = p;
+  body.max_torque = 1.0;
+  body.motor_no_load_speed = std::numeric_limits<double>::infinity();
+  body.motor_inertia = 0.0;
+  return SX::vertcat({continuous_dynamics(x, tau_c, body), slip, (tau_m - tau_c) / p.motor_inertia});
+}
+
+}  // namespace
+
+Plant::Plant(const Params &p, double dt, int substeps) : p_(p) {
+  if (p.backlash > 0.0) {
+    const SX z = SX::sym("z", NXP), u = SX::sym("u", NU);
+    const double h = dt / substeps;
+    SX zn = z;
+    for (int i = 0; i < substeps; ++i) {
+      const SX k1 = backlash_dynamics(zn, u, p);
+      const SX k2 = backlash_dynamics(zn + h / 2 * k1, u, p);
+      const SX k3 = backlash_dynamics(zn + h / 2 * k2, u, p);
+      const SX k4 = backlash_dynamics(zn + h * k3, u, p);
+      zn = zn + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4);
+    }
+    F_ = casadi::Function("F", {z, u}, {zn});
+  } else {
+    F_ = make_rk4_function(p, dt, substeps);  // reads and writes z[0..NX) only
+  }
+  arg_.resize(F_.sz_arg());
+  res_.resize(F_.sz_res());
+  iw_.resize(F_.sz_iw());
+  w_.resize(F_.sz_w());
+}
+
+Plant::State Plant::start(const std::array<double, NX> &x, double gap) const {
+  const auto [w_l, w_r] = wheel_speeds(SX(std::vector<double>(x.begin(), x.end())), p_);
+  State z{};
+  std::copy(x.begin(), x.end(), z.begin());
+  z[NX] = z[NX + 1] = gap * p_.backlash;
+  z[NX + 2] = static_cast<double>(w_l);
+  z[NX + 3] = static_cast<double>(w_r);
+  return z;
+}
+
+void Plant::step(State &z, const std::array<double, NU> &u) {
+  State zn = z;
+  arg_[0] = z.data();
+  arg_[1] = u.data();
+  res_[0] = zn.data();
+  F_(arg_.data(), res_.data(), iw_.data(), w_.data(), 0);
+  z = zn;
 }
 
 }  // namespace balancio_nmpc

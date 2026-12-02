@@ -92,3 +92,33 @@ TEST(Model, BackEmfLimitsSpeed) {
   const double k = p.max_torque / p.motor_no_load_speed;
   EXPECT_NEAR(x[3] / p.r, p.max_torque / (k + p.calpha), 0.01 * p.max_torque / (k + p.calpha));
 }
+
+TEST(Plant, TightGearboxMatchesTheModel) {
+  // Almost no free play: the plant with its rotors on a stiff gear mesh
+  // follows the rigid model.
+  const Params rigid = params();
+  Params tight = rigid;
+  tight.backlash = 1e-6;
+  balancio_nmpc::Plant a(rigid, DT, 20), b(tight, DT, 20);
+  auto za = a.start({0, 0.1, 0, 0.1, 0, 0.2}), zb = b.start({0, 0.1, 0, 0.1, 0, 0.2});
+  for (int i = 0; i < 15; ++i) {  // 0.3 s
+    a.step(za, {0.4, 0.2});
+    b.step(zb, {0.4, 0.2});
+  }
+  for (int i = 0; i < NX; ++i) EXPECT_NEAR(za[i], zb[i], 0.02 * std::fmax(0.1, std::fabs(za[i]))) << i;
+}
+
+TEST(Plant, NothingIsTransmittedInsideTheGap) {
+  // Upright and at rest with the rotors mid-gap: the motors spin up freely
+  // and the robot doesn't feel them until the teeth meet.
+  Params p = params();
+  p.backlash = 0.1;
+  balancio_nmpc::Plant plant(p, 0.005, 5);
+  auto z = plant.start(std::array<double, NX>{});
+  plant.step(z, {1.0, 1.0});
+  for (int i = 0; i < NX; ++i) EXPECT_EQ(z[i], 0.0) << i;
+  EXPECT_GT(z[NX], 0.0);      // the rotor moved into the gap
+  EXPECT_LT(z[NX], p.backlash);
+  for (int i = 0; i < 20; ++i) plant.step(z, {1.0, 1.0});
+  EXPECT_GT(z[3], 0.0);  // then the wheels drive
+}

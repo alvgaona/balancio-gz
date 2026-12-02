@@ -16,7 +16,10 @@
 #pragma once
 
 #include <casadi/casadi.hpp>
+
+#include <array>
 #include <string>
+#include <vector>
 
 #include "balancio_nmpc/dims.hpp"
 
@@ -37,6 +40,11 @@ struct Params {
   double motor_no_load_speed;  // [rad/s]
   double motor_inertia;        // rotor inertia at the wheel [kg m^2]
   double g = 9.81;             // [m/s^2]
+  // Gearbox, for the simulated plant only (Plant): the controllers assume a
+  // rigid gearbox.
+  double backlash = 0.0;        // half of the total free play at the wheel [rad]
+  double gear_stiffness = 10.0;  // gear mesh stiffness [N m/rad]
+  double gear_damping = 0.01;   // gear mesh damping [N m s/rad]
 
   static Params from_yaml(const std::string &path);
 };
@@ -59,5 +67,42 @@ casadi::SX rk4_step(const casadi::SX &x, const casadi::SX &u, const casadi::SX &
 
 // Discrete-time model x_{k+1} = F(x_k, u_k), RK4 with zero-order-hold input.
 casadi::Function make_rk4_function(const Params &p, double dt, int substeps = 1);
+
+// The plant to simulate in tests, benchmarks and training. With p.backlash = 0
+// it is the model above. With backlash, each motor drives its wheel through a
+// gap of +-backlash, as in balancio_description/gear_motor.py: nothing is
+// transmitted inside the gap, and in contact the teeth are a stiff spring with
+// damping that can only push. The rotors are then states of their own:
+//
+//   z = [x; gap_L, gap_R; w_m_L, w_m_R]   gap = rotor angle - wheel angle,
+//                                         w_m the rotor speed, at the wheel
+//
+// Without backlash the last four are unused.
+constexpr int NXP = NX + 4;
+
+class Plant {
+ public:
+  using State = std::array<double, NXP>;
+
+  // Steps of dt, RK4 with substeps. With backlash the gear mesh is stiff:
+  // keep dt / substeps at or below 2 ms.
+  Plant(const Params &p, double dt, int substeps);
+
+  // z for the robot state x: the rotors turning with the wheels, and placed in
+  // the free play by gap in [-1, 1] (0: centered).
+  State start(const std::array<double, NX> &x, double gap = 0.0) const;
+
+  // Advance z by dt under duty u (zero-order hold). z[0..NX) is x.
+  void step(State &z, const std::array<double, NU> &u);
+
+ private:
+  Params p_;
+  casadi::Function F_;
+  // Work memory, so a step allocates nothing.
+  std::vector<const double *> arg_;
+  std::vector<double *> res_;
+  std::vector<casadi_int> iw_;
+  std::vector<double> w_;
+};
 
 }  // namespace balancio_nmpc
