@@ -9,6 +9,7 @@ find_package(ament_cmake REQUIRED)
 find_package(casadi REQUIRED)
 find_package(acados REQUIRED)
 find_package(yaml-cpp REQUIRED)
+find_package(Eigen3 REQUIRED)
 
 set(BALANCIO_PARAMS_FILE
   ${CMAKE_CURRENT_SOURCE_DIR}/../balancio_description/config/balancio.yaml
@@ -49,7 +50,15 @@ target_compile_options(balancio_model PRIVATE -O2 -w)
 
 # Solve-time benchmark: SQP vs RTI over horizons, in closed loop.
 add_executable(bench_nmpc tools/bench_nmpc.cpp)
-target_link_libraries(bench_nmpc balancio_nmpc)
+target_link_libraries(bench_nmpc balancio_nmpc Eigen3::Eigen)
+
+# PPO training of the neural-network policy on the CasADi model (policy.hpp).
+add_executable(train_ppo tools/train_ppo.cpp)
+target_link_libraries(train_ppo balancio_nmpc Eigen3::Eigen)
+
+# Monte Carlo comparison of the NMPC and the policies over random episodes.
+add_executable(monte_carlo tools/monte_carlo.cpp)
+target_link_libraries(monte_carlo balancio_nmpc Eigen3::Eigen)
 
 # The ROS 2 node, a drop-in for balancio_control's mpc_node.py.
 find_package(rclcpp REQUIRED)
@@ -123,6 +132,14 @@ if(BUILD_TESTING)
   target_link_libraries(test_ekf balancio_nmpc)
   target_compile_definitions(test_ekf PRIVATE EKF_REFERENCE="${EKF_REFERENCE}")
   set_tests_properties(test_ekf PROPERTIES FIXTURES_REQUIRED ekf_reference)
+
+  # The policy network: backpropagation against finite differences.
+  balancio_add_gtest(test_policy test/test_policy.cpp)
+  target_include_directories(test_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(test_policy Eigen3::Eigen)
+
+  # monte_carlo runs, with the EKF and a delay in the loop.
+  add_test(NAME monte_carlo COMMAND monte_carlo ${PARAMS_FILE} episodes=3 ekf=1 delay=5 predict=1)
 
   # The generated C against CasADi, and the Jacobian layout acados expects.
   balancio_add_gtest(test_codegen test/test_codegen.cpp)
