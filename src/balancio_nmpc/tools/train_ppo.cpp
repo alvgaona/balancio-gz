@@ -1,10 +1,11 @@
 // PPO training of the neural-network policy (policy.hpp) on the CasADi model:
 // no ROS, no Gazebo, one thread.
 //
-// usage: train_ppo <balancio.yaml> <policy out> [million steps] [seed] [max backlash, rad]
+// usage: train_ppo <balancio.yaml> <policy out> [million steps] [seed] [max backlash, rad] [ekf, 0|1]
 //
 // With a max backlash, each plant also gets gearbox backlash up to it (several
-// times slower to simulate). The policy doesn't see the rotors.
+// times slower to simulate). The policy doesn't see the rotors. With ekf, the
+// policy sees the IMU-only EKF's estimate, as in the node, not the true state.
 //
 // Each environment is the model with every parameter off by up to +-15 %, so
 // the policy has to work on a plant it doesn't know exactly. The reward is
@@ -26,10 +27,9 @@
 #include "balancio_nmpc/model.hpp"
 #include "balancio_nmpc/nmpc.hpp"
 #include "balancio_nmpc/policy.hpp"
+#include "imu.hpp"
 
 using namespace balancio_nmpc;
-using State = std::array<double, NX>;
-using Input = std::array<double, NU>;
 
 namespace {
 
@@ -50,6 +50,10 @@ struct Env {
   Plant::State z{};  // the robot state x, then the plant's rotors
   Input u{};         // last duty sent
   State ref{};       // [x_ref, 0, psi_ref, v, 0, w]
+  // With the EKF in the loop: the filter, its clock and its estimate of x.
+  ImuEkf ekf{NmpcConfig().dt};
+  double t = 0.0;
+  State est{};
   State x() const {
     State s;
     std::copy_n(z.begin(), NX, s.begin());
@@ -76,7 +80,7 @@ struct Adam {
 int main(int argc, char **argv) {
   if (argc < 3) {
     std::fprintf(stderr,
-                 "usage: %s <balancio.yaml> <policy out> [million steps] [seed] [max backlash]\n",
+                 "usage: %s <balancio.yaml> <policy out> [million steps] [seed] [max backlash] [ekf]\n",
                  argv[0]);
     return 2;
   }
@@ -84,6 +88,7 @@ int main(int argc, char **argv) {
   const int iters = (argc > 3 ? std::atof(argv[3]) : 50.0) * 1e6 / (ENVS * STEPS);
   std::mt19937 rng(argc > 4 ? std::atoi(argv[4]) : 0);
   const double max_backlash = argc > 5 ? std::atof(argv[5]) : 0.0;
+  const bool use_ekf = argc > 6 && std::atoi(argv[6]);
   const NmpcConfig cfg;  // cost weights and dt
 
   auto uni = [&](double a) { return std::uniform_real_distribution<double>(-a, a)(rng); };
@@ -106,12 +111,21 @@ int main(int argc, char **argv) {
     e.ref[5] = stop ? 0.0 : uni(MAX_YAW_RATE);
   };
   auto reset = [&](Env &e, const Plant &plant) {  // leaning, moving and off the reference
-    const State x{0.0, uni(0.5), 0.0, uni(0.5), uni(1.0), uni(1.0)};
+    State x{0.0, uni(0.5), 0.0, uni(0.5), uni(1.0), uni(1.0)};
+    if (use_ekf) x[3] = 0.0;  // the EKF starts at rest, as the robot does
     e.z = plant.start(x, max_backlash > 0.0 ? uni(1.0) : 0.0);
     e.u = {0.0, 0.0};
     e.ref = {uni(0.2), 0.0, uni(0.5), 0.0, 0.0, 0.0};
     command(e);
+    if (use_ekf) {
+      e.ekf = ImuEkf(cfg.dt);
+      e.t = 0.0;
+      feed_imu(e.ekf, x, e.t, rng);
+      e.est = e.ekf.step(e.t);
+    }
   };
+  // What the policy sees of an environment.
+  auto see = [&](const Env &e) { return observe(use_ekf ? e.est : e.x(), e.ref, e.u); };
   std::vector<Env> envs(ENVS);
   for (int i = 0; i < ENVS; ++i) reset(envs[i], plants[i % PLANTS]);
 
@@ -134,7 +148,7 @@ int main(int argc, char **argv) {
     Eigen::ArrayXf sigma = log_std.array().exp();
 
     // Rollout.
-    for (int i = 0; i < ENVS; ++i) obs.col(i) = observe(envs[i].x(), envs[i].ref, envs[i].u);
+    for (int i = 0; i < ENVS; ++i) obs.col(i) = see(envs[i]);
     for (int t = 0; t < STEPS; ++t) {
       const Matrix mu = actor.forward(obs);
       O.middleCols(t * ENVS, ENVS) = obs;
@@ -152,18 +166,29 @@ int main(int argc, char **argv) {
           u[j] = std::clamp<double>(A(j, k), -cfg.max_duty, cfg.max_duty);
           cost += cfg.r[j] * u[j] * u[j] + cfg.r_rate[j] * (u[j] - e.u[j]) * (u[j] - e.u[j]);
         }
+        if (use_ekf) e.ekf.set_input(e.t, u);
         plants[i % PLANTS].step(e.z, u);
         e.u = u;
+        if (use_ekf) {
+          e.t += cfg.dt;
+          feed_imu(e.ekf, e.x(), e.t, rng);
+          e.est = e.ekf.step(e.t);
+        }
         // Not clamped to the robot as the node does (max_position_lead): once
         // clamped, lagging costs the same at any speed and the policy settles for it.
         e.ref[0] += e.ref[3] * cfg.dt;
         e.ref[2] += e.ref[5] * cfg.dt;
-        for (int j = 0; j < NX; ++j) cost += cfg.q[j] * (e.z[j] - e.ref[j]) * (e.z[j] - e.ref[j]);
+        // The cost is on the true state, but for the position with the EKF:
+        // the reference lives in the estimate's frame, as in the node, and the
+        // true position drifts from it unseen (0.3 m and most of the cost).
+        State s = e.x();
+        if (use_ekf) s[0] = e.est[0];
+        for (int j = 0; j < NX; ++j) cost += cfg.q[j] * (s[j] - e.ref[j]) * (s[j] - e.ref[j]);
         fell[i] = std::fabs(e.z[1]) > FALL_ANGLE;
         rew[k] = -REWARD_SCALE * cost - (fell[i] ? FALL_COST : 0.0);
         cost_sum += cost;
         falls += fell[i];
-        obs.col(i) = observe(e.x(), e.ref, e.u);
+        obs.col(i) = see(e);
       }
       // Value of where each step ended, before an event moves the state or
       // the command: events aren't the policy's doing, so the advantage
@@ -178,7 +203,7 @@ int main(int argc, char **argv) {
           reset(envs[i], plants[i % PLANTS]);
         else
           command(envs[i]);
-        obs.col(i) = observe(envs[i].x(), envs[i].ref, envs[i].u);
+        obs.col(i) = see(envs[i]);
       }
     }
 

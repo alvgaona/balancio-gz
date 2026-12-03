@@ -40,6 +40,7 @@
 #include "balancio_nmpc/model.hpp"
 #include "balancio_nmpc/nmpc.hpp"
 #include "balancio_nmpc/policy.hpp"
+#include "imu.hpp"
 
 using namespace balancio_nmpc;
 
@@ -47,8 +48,6 @@ namespace {
 
 constexpr int SUB = 4;  // plant steps per control period: the resolution of the delay
 constexpr double DURATION = 10.0, COMMAND_PERIOD = 2.5, FALL_ANGLE = 1.0;
-// IMU noise std [theta, psi, dtheta, dpsi]: what the EKF assumes (its r).
-constexpr double IMU_NOISE[4] = {3e-3, 1e-2, 5e-3, 5e-3};
 
 struct Controller {
   std::string name;
@@ -62,13 +61,6 @@ struct Controller {
   long steps = 0;
   int falls = 0;
 };
-
-// Orientation (x, y, z, w) of the robot at pitch theta and yaw psi, no roll.
-std::array<double, 4> imu_quat(double theta, double psi) {
-  const double sp = std::sin(theta / 2), cp = std::cos(theta / 2);
-  const double sy = std::sin(psi / 2), cy = std::cos(psi / 2);
-  return {-sp * sy, sp * cy, cp * sy, cp * cy};
-}
 
 }  // namespace
 
@@ -168,8 +160,6 @@ int main(int argc, char **argv) {
     for (Controller &c : controllers) {
       c.reset();
       std::mt19937 noise_rng(noise_seed);  // the same noise for every controller
-      std::normal_distribution<double> normal;
-      auto noise = [&](int i) { return IMU_NOISE[i] * normal(noise_rng); };
       ImuEkf ekf(dt);
       Plant::State z = plant.start({0.0, pitch0, 0.0, 0.0, 0.0, 0.0}, gap);
       Input u{}, u_before{}, u_motor{};  // last duty sent, the one before, the one in force
@@ -190,8 +180,7 @@ int main(int argc, char **argv) {
         // reaches the motors (until then they keep the last duty sent).
         State xc;
         if (use_ekf) {
-          ekf.update_imu(imu_quat(x[1] + bias + noise(0), x[2] + noise(1)),
-                         {0.0, x[4] + noise(2), (x[5] + noise(3)) * std::cos(x[1])}, t);
+          feed_imu(ekf, x, t, noise_rng, bias);
           xc = ekf.step(t + ahead);
         } else {
           Plant::State zp = z;

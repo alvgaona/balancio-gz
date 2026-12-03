@@ -138,6 +138,9 @@ if(BUILD_TESTING)
   target_include_directories(test_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(test_policy Eigen3::Eigen)
 
+  # train_ppo runs two iterations, with backlash and the EKF in the loop.
+  add_test(NAME train_ppo COMMAND train_ppo ${PARAMS_FILE} train_ppo_test.txt 0.07 0 0.06 1)
+
   # monte_carlo runs, with the EKF and a delay in the loop.
   add_test(NAME monte_carlo COMMAND monte_carlo ${PARAMS_FILE} episodes=3 ekf=1 delay=5 predict=1)
 
