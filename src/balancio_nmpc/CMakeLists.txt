@@ -60,7 +60,8 @@ target_link_libraries(train_ppo balancio_nmpc Eigen3::Eigen)
 add_executable(monte_carlo tools/monte_carlo.cpp)
 target_link_libraries(monte_carlo balancio_nmpc Eigen3::Eigen)
 
-# The ROS 2 node, a drop-in for balancio_control's mpc_node.py.
+# The ROS 2 nodes: mpc_node, a drop-in for balancio_control's mpc_node.py, and
+# policy_node, the same with a neural-network policy in place of the NMPC.
 find_package(rclcpp REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -68,11 +69,14 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
-add_executable(mpc_node src/mpc_node.cpp)
-target_link_libraries(mpc_node balancio_nmpc rclcpp::rclcpp ament_index_cpp::ament_index_cpp
-  ${std_msgs_TARGETS} ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS}
-  tf2_ros::tf2_ros)
-install(TARGETS mpc_node RUNTIME DESTINATION lib/${PROJECT_NAME})
+foreach(node mpc_node policy_node)
+  add_executable(${node} src/${node}.cpp)
+  target_link_libraries(${node} balancio_nmpc rclcpp::rclcpp ament_index_cpp::ament_index_cpp
+    ${std_msgs_TARGETS} ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS}
+    tf2_ros::tf2_ros)
+endforeach()
+target_link_libraries(policy_node Eigen3::Eigen)
+install(TARGETS mpc_node policy_node RUNTIME DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY include/ DESTINATION include)
 install(FILES ${GEN_DIR}/balancio_model.c ${GEN_DIR}/balancio_model.h

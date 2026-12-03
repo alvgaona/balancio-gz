@@ -1,11 +1,14 @@
-"""NMPC controller, plus the path follower when a trajectory is given.
+"""The controller, plus the path follower when a trajectory is given.
 
 controller:=python runs balancio_control's CasADi NMPC, controller:=cpp the
-acados one from balancio_nmpc. Both read mpc.yaml and use the same topics.
+acados one from balancio_nmpc, and controller:=policy a neural-network policy
+(policy_file:=<file from train_ppo>) in place of the NMPC. All read mpc.yaml
+and use the same topics.
 """
 
 import os
 
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -24,6 +27,9 @@ def generate_launch_description() -> LaunchDescription:
     mpc_config = os.path.join(ctrl, "config", "mpc.yaml")
     model_file = LaunchConfiguration("params_file")
     trajectory = LaunchConfiguration("trajectory")
+    # The policy node takes the estimator and limits of the NMPC's section.
+    with open(mpc_config) as f:
+        mpc_params = yaml.safe_load(f)["balancio_mpc"]["ros__parameters"]
 
     return LaunchDescription(
         [
@@ -37,7 +43,14 @@ def generate_launch_description() -> LaunchDescription:
                 default_value=os.path.join(desc, "config", "balancio.yaml"),
             ),
             DeclareLaunchArgument(
-                "controller", default_value="python", description="python | cpp"
+                "controller",
+                default_value="python",
+                description="python | cpp | policy",
+            ),
+            DeclareLaunchArgument(
+                "policy_file",
+                default_value="",
+                description="Policy from train_ppo, for controller:=policy",
             ),
             *[
                 Node(
@@ -57,6 +70,22 @@ def generate_launch_description() -> LaunchDescription:
                     ("cpp", "balancio_nmpc"),
                 ]
             ],
+            Node(
+                package="balancio_nmpc",
+                executable="policy_node",
+                name="balancio_policy",
+                parameters=[
+                    mpc_params,
+                    {
+                        "model_file": model_file,
+                        "policy_file": LaunchConfiguration("policy_file"),
+                    },
+                ],
+                output="screen",
+                condition=IfCondition(
+                    EqualsSubstitution(LaunchConfiguration("controller"), "policy")
+                ),
+            ),
             Node(
                 package="balancio_control",
                 executable="path_follower",

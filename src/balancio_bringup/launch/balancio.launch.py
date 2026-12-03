@@ -40,9 +40,19 @@ def generate_launch_description() -> LaunchDescription:
             ),
             include("sim.launch.py", ["headless", "initial_pitch", "params_file"]),
             DeclareLaunchArgument(
-                "controller", default_value="python", description="python | cpp"
+                "controller",
+                default_value="python",
+                description="python | cpp | policy",
             ),
-            include("control.launch.py", ["trajectory", "params_file", "controller"]),
+            DeclareLaunchArgument(
+                "policy_file",
+                default_value="",
+                description="Policy from train_ppo, for controller:=policy",
+            ),
+            include(
+                "control.launch.py",
+                ["trajectory", "params_file", "controller", "policy_file"],
+            ),
             include(
                 "viz.launch.py", [], condition=IfCondition(LaunchConfiguration("rviz"))
             ),

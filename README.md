@@ -38,6 +38,10 @@ The controller is the Python one (CasADi) by default. Add `controller:=cpp` for 
 (`balancio_nmpc`, acados), the version meant for the ESP32. Both read
 `balancio_control/config/mpc.yaml` and use the same topics.
 
+`controller:=policy policy_file:=<file>` runs a neural-network policy in place of the NMPC,
+with the same estimator and topics. Train one with `train_ppo` (in `balancio_nmpc`) and
+compare it to the NMPC with `monte_carlo`; both are built by `pixi run test-cpp`.
+
 Each part also has its own launch file in `balancio_bringup`, to run in separate shells:
 `sim.launch.py` (Gazebo and the robot), `control.launch.py` (the controller and path follower)
 and `viz.launch.py` (RViz).
